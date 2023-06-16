@@ -19,7 +19,7 @@ module Scenic
     end
 
     def path
-      File.join("db", "views", filename)
+      Scenic.migrations_path.join('../views', filename).to_s
     end
 
     def version

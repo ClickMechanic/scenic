@@ -13,6 +13,8 @@ require "scenic/index"
 # Scenic adds methods `ActiveRecord::Migration` to create and manage database
 # views in Rails applications.
 module Scenic
+  DEFAULT_MIGRATIONS_PATH = 'db/migrate'
+
   # Hooks Scenic into Rails.
   #
   # Enables scenic migration methods, migration reversability, and `schema.rb`
@@ -29,5 +31,12 @@ module Scenic
   # via {Configuration}.
   def self.database
     configuration.database
+  end
+
+  # The migrations path for the current database
+  #
+  def self.migrations_path
+    path = ActiveRecord::Base.connection_db_config.migrations_paths || DEFAULT_MIGRATIONS_PATH
+    Pathname.new(path)
   end
 end
