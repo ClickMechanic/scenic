@@ -40,7 +40,7 @@ module Scenic
         attr_reader :connection, :speaker
 
         def try_index_create(index)
-          success = with_savepoint(index.index_name) do
+          success = with_savepoint do
             connection.execute(index.definition)
           end
 
@@ -51,13 +51,15 @@ module Scenic
           end
         end
 
-        def with_savepoint(name)
-          connection.execute("SAVEPOINT #{name}")
+        SAVEPOINT_NAME = "scenic_index_reapplication".freeze
+
+        def with_savepoint
+          connection.execute("SAVEPOINT #{SAVEPOINT_NAME}")
           yield
-          connection.execute("RELEASE SAVEPOINT #{name}")
+          connection.execute("RELEASE SAVEPOINT #{SAVEPOINT_NAME}")
           true
         rescue
-          connection.execute("ROLLBACK TO SAVEPOINT #{name}")
+          connection.execute("ROLLBACK TO SAVEPOINT #{SAVEPOINT_NAME}")
           false
         end
 
