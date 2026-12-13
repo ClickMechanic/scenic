@@ -20,8 +20,10 @@ module Scenic
         private
 
         attr_reader :connection
-        delegate :quote_table_name, to: :connection
+        delegate :quote, :quote_table_name, to: :connection
 
+        # Resolves the name exactly as the subsequent DROP does, so only
+        # indexes on that one relation are returned.
         def indexes_on(name)
           connection.execute(<<-SQL)
             SELECT
@@ -31,11 +33,9 @@ module Scenic
             FROM pg_class t
             INNER JOIN pg_index d ON t.oid = d.indrelid
             INNER JOIN pg_class i ON d.indexrelid = i.oid
-            LEFT JOIN pg_namespace n ON n.oid = i.relnamespace
             WHERE i.relkind = 'i'
               AND d.indisprimary = 'f'
-              AND t.relname = '#{name}'
-              AND n.nspname = ANY (current_schemas(false))
+              AND t.oid = to_regclass(#{quote(quote_table_name(name))})
             ORDER BY i.relname
           SQL
         end
