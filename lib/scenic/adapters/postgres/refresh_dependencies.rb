@@ -35,35 +35,19 @@ module Scenic
           # We're given an array from the SQL query that looks kind of like this
           # [["view_name", "{'dependency_1', 'dependency_2'}"]]
           #
-          # We need to parse that into a more easy to understand data type so we
-          # can use the Tsort module from the Standard Library to topologically
-          # sort those out so we can refresh in the correct order, so we parse
-          # that raw data into a hash.
+          # The rows only describe the view being refreshed and the materialized
+          # views it transitively depends on. We parse that raw data into a hash
+          # so we can use the Tsort module from the Standard Library to
+          # topologically sort those out and refresh in the correct order.
           #
-          # Then, once Tsort has worked it magic, we're given a sorted 1-D array
+          # Once Tsort has worked its magic, we're given a sorted 1-D array
           # ["dependency_1", "dependency_2", "view_name"]
           #
-          # So we then need to slice off just the bit leading up to the view
-          # that we're refreshing, so we find where in the topologically sorted
-          # array our given view is, and return all the dependencies up to that
-          # point.
+          # The view being refreshed is dropped from that list since the caller
+          # refreshes it itself.
           def to_sorted_array
             dependency_hash = parse_to_hash(raw_dependencies)
-            sorted_arr = tsort(dependency_hash)
-
-            idx = sorted_arr.find_index do |dep|
-              if view_to_refresh.to_s.include?(".")
-                dep == view_to_refresh.to_s
-              else
-                dep.ends_with?(".#{view_to_refresh}")
-              end
-            end
-
-            if idx.present?
-              sorted_arr[0...idx]
-            else
-              []
-            end
+            tsort(dependency_hash) - [view_to_refresh]
           end
 
           private
@@ -87,28 +71,71 @@ module Scenic
           end
         end
 
+        RESOLVE_VIEW_SQL = <<-SQL.freeze
+          SELECT class.oid, namespace.nspname || '.' || class.relname
+          FROM pg_class AS class
+          JOIN pg_namespace AS namespace ON namespace.oid = class.relnamespace
+          WHERE class.oid = to_regclass(%<name>s::text)
+          AND class.relkind = 'm';
+        SQL
+
         DEPENDENCY_SQL = <<-SQL.freeze
+          WITH RECURSIVE ancestors(view_oid, dependency_oid) AS (
+            SELECT rewrite.ev_class, depend.refobjid
+            FROM pg_rewrite AS rewrite
+            JOIN pg_depend AS depend
+              ON depend.classid = 'pg_rewrite'::regclass
+              AND depend.objid = rewrite.oid
+              AND depend.refclassid = 'pg_class'::regclass
+            JOIN pg_class AS class_for_depend ON class_for_depend.oid = depend.refobjid
+            WHERE rewrite.ev_class = %<oid>d
+            AND class_for_depend.relkind = 'm'
+            AND depend.refobjid <> rewrite.ev_class
+            UNION
+            SELECT rewrite.ev_class, depend.refobjid
+            FROM ancestors
+            JOIN pg_rewrite AS rewrite ON rewrite.ev_class = ancestors.dependency_oid
+            JOIN pg_depend AS depend
+              ON depend.classid = 'pg_rewrite'::regclass
+              AND depend.objid = rewrite.oid
+              AND depend.refclassid = 'pg_class'::regclass
+            JOIN pg_class AS class_for_depend ON class_for_depend.oid = depend.refobjid
+            WHERE class_for_depend.relkind = 'm'
+            AND depend.refobjid <> rewrite.ev_class
+          )
           SELECT rewrite_namespace.nspname || '.' || class_for_rewrite.relname AS materialized_view,
-          array_agg(depend_namespace.nspname || '.' || class_for_depend.relname) AS depends_on
-          FROM pg_rewrite AS rewrite
-          JOIN pg_class AS class_for_rewrite ON rewrite.ev_class = class_for_rewrite.oid
-          JOIN pg_depend AS depend ON rewrite.oid = depend.objid
-          JOIN pg_class AS class_for_depend ON depend.refobjid = class_for_depend.oid
+          array_agg(DISTINCT depend_namespace.nspname || '.' || class_for_depend.relname) AS depends_on
+          FROM ancestors
+          JOIN pg_class AS class_for_rewrite ON class_for_rewrite.oid = ancestors.view_oid
+          JOIN pg_class AS class_for_depend ON class_for_depend.oid = ancestors.dependency_oid
           JOIN pg_namespace AS rewrite_namespace ON rewrite_namespace.oid = class_for_rewrite.relnamespace
           JOIN pg_namespace AS depend_namespace ON depend_namespace.oid = class_for_depend.relnamespace
-          WHERE class_for_depend.relkind = 'm'
-          AND class_for_rewrite.relkind = 'm'
-          AND class_for_depend.relname != class_for_rewrite.relname
           GROUP BY class_for_rewrite.relname, rewrite_namespace.nspname
           ORDER BY class_for_rewrite.relname;
         SQL
 
         private_constant "DependencyParser"
+        private_constant "RESOLVE_VIEW_SQL"
         private_constant "DEPENDENCY_SQL"
 
         def dependencies
-          raw_dependency_info = connection.select_rows(DEPENDENCY_SQL)
-          DependencyParser.new(raw_dependency_info, name).to_sorted_array
+          view_oid, view_name = resolve_view
+          return [] if view_oid.nil?
+
+          raw_dependency_info = connection.select_rows(
+            format(DEPENDENCY_SQL, oid: Integer(view_oid)),
+          )
+          DependencyParser.new(raw_dependency_info, view_name).to_sorted_array
+        end
+
+        # Resolves the name exactly as REFRESH MATERIALIZED VIEW will, honoring
+        # the current search_path, so only the view that is about to be
+        # refreshed and its own ancestors are considered.
+        def resolve_view
+          quoted_name = connection.quote(connection.quote_table_name(name.to_s))
+          connection.select_rows(
+            format(RESOLVE_VIEW_SQL, name: quoted_name),
+          ).first
         end
       end
     end
